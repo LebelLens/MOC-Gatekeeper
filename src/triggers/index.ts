@@ -12,16 +12,24 @@ import {
   extractLinkedIssueKeys,
   fetchIssueSnapshot,
 } from '../lib/conflicts';
+import {
+  getMocRecordProperty,
+  getProjectConfigProperty,
+  listMocRecordProperties,
+  MOC_RECORD_PROPERTY_KEY,
+  PROJECT_CONFIG_PROPERTY_KEY,
+  setMocRecordProperty,
+} from '../lib/entityProperties';
 import { evaluateReadiness } from '../lib/riskEngine';
 import {
   appendAuditEvent,
+  buildDefaultProjectConfig,
   extractProjectKey,
   getMocRecord,
-  getProjectConfig,
-  listMocRecords,
+  getStoredProjectConfig,
   saveMocRecord,
 } from '../lib/storage';
-import { MocRecord, SignOffRole, SimopsConflict } from '../lib/types';
+import { MocRecord, ProjectConfig, SignOffRole, SimopsConflict } from '../lib/types';
 
 interface ConfluenceUpdatedEvent {
   eventType?: string;
@@ -119,12 +127,45 @@ function markSignOffsInvalidated(record: MocRecord, reason: string, nowIso: stri
   return invalidatedRoles;
 }
 
+async function loadProjectConfigForTrigger(projectKey: string): Promise<ProjectConfig> {
+  let config: ProjectConfig | null = null;
+  try {
+    config = await getProjectConfigProperty(projectKey, 'asApp');
+  } catch (err) {
+    console.error(
+      `[moc-trigger] Failed reading project property ${projectKey}/${PROJECT_CONFIG_PROPERTY_KEY}:`,
+      err
+    );
+  }
+  if (config) {
+    return config;
+  }
+  return (await getStoredProjectConfig(projectKey)) ?? buildDefaultProjectConfig(projectKey);
+}
+
+async function persistRecordFromTrigger(record: MocRecord): Promise<void> {
+  try {
+    await setMocRecordProperty(record, 'asApp');
+  } catch (err) {
+    console.error(
+      `[moc-trigger] Failed mirroring ${record.issueKey}/${MOC_RECORD_PROPERTY_KEY} via asApp:`,
+      err
+    );
+    throw err;
+  }
+  try {
+    await saveMocRecord(record);
+  } catch (err) {
+    console.error(`[moc-trigger] Best-effort KVS write failed for ${record.issueKey}:`, err);
+  }
+}
+
 async function recomputeRecordReadiness(record: MocRecord): Promise<SimopsConflict[]> {
   let conflicts: SimopsConflict[] = [];
   let conflictLookupError: string | null = null;
 
   try {
-    const projectConfig = await getProjectConfig(record.projectKey);
+    const projectConfig = await loadProjectConfigForTrigger(record.projectKey);
     conflicts = await detectSimopsConflicts({
       projectConfig,
       equipmentTag: record.equipmentTag,
@@ -134,6 +175,7 @@ async function recomputeRecordReadiness(record: MocRecord): Promise<SimopsConfli
     });
   } catch (err) {
     conflictLookupError = err instanceof Error ? err.message : String(err);
+    console.error(`[moc-trigger] SIMOPS conflict lookup failed for ${record.issueKey}:`, err);
   }
 
   const evaluation = evaluateReadiness({
@@ -194,7 +236,11 @@ export async function onConfluencePageUpdated(event: ConfluenceUpdatedEvent): Pr
     }
   }
 
-  const allRecords = await listMocRecords();
+  // Discover MOC records via Jira entity properties (KVS is isolated in Confluence context).
+  const { records: allRecords } = await listMocRecordProperties({
+    openOnly: false,
+    mode: 'asApp',
+  });
   const now = new Date().toISOString();
   const actor = event.atlassianId || 'system:confluence-trigger';
 
@@ -228,7 +274,7 @@ export async function onConfluencePageUpdated(event: ConfluenceUpdatedEvent): Pr
 
     // Recompute readiness & blockers even if conflict lookup fails so workflow gate re-locks immediately.
     await recomputeRecordReadiness(record);
-    await saveMocRecord(record);
+    await persistRecordFromTrigger(record);
 
     await appendAuditEvent({
       issueKey: record.issueKey,
@@ -258,7 +304,21 @@ export async function onJiraIssueUpdated(event: JiraUpdatedEvent): Promise<void>
     return;
   }
 
-  const record = await getMocRecord(issueKey);
+  let record: MocRecord | null = null;
+  try {
+    record = await getMocRecordProperty(issueKey, 'asApp');
+  } catch (err) {
+    console.error(
+      `[moc-trigger] Failed reading issue property ${issueKey}/${MOC_RECORD_PROPERTY_KEY}; falling back to KVS:`,
+      err
+    );
+  }
+  if (!record) {
+    record = await getMocRecord(issueKey);
+    if (record) {
+      console.info(`[moc-trigger] Loaded ${issueKey} from KVS fallback (entity property missing).`);
+    }
+  }
   if (!record) {
     return;
   }
@@ -376,7 +436,7 @@ export async function onJiraIssueUpdated(event: JiraUpdatedEvent): Promise<void>
   record.updatedBy = actor;
 
   const conflicts = await recomputeRecordReadiness(record);
-  await saveMocRecord(record);
+  await persistRecordFromTrigger(record);
 
   if (invalidationReason) {
     await appendAuditEvent({

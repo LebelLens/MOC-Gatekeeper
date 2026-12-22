@@ -5,14 +5,21 @@
 
 import { checkPinnedSopDrift } from '../lib/confluence';
 import { detectSimopsConflicts, fetchIssueMetadata } from '../lib/conflicts';
+import {
+  getMocRecordProperty,
+  getProjectConfigProperty,
+  MOC_RECORD_PROPERTY_KEY,
+  PROJECT_CONFIG_PROPERTY_KEY,
+} from '../lib/entityProperties';
 import { evaluateReadiness } from '../lib/riskEngine';
 import {
   appendAuditEvent,
+  buildDefaultProjectConfig,
   extractProjectKey,
   getMocRecord,
-  getProjectConfig,
+  getStoredProjectConfig,
 } from '../lib/storage';
-import { ValidationResult } from '../lib/types';
+import { MocRecord, ProjectConfig, ValidationResult } from '../lib/types';
 
 interface WorkflowValidatorPayload {
   issue?: {
@@ -45,11 +52,35 @@ export async function validateMocGate(
     const projectKey =
       payload?.issue?.fields?.project?.key?.trim().toUpperCase() || extractProjectKey(issueKey);
 
-    // 1. Load MOC record & project config from KVS.
-    const [record, projectConfig] = await Promise.all([
-      getMocRecord(issueKey),
-      getProjectConfig(projectKey),
-    ]);
+    // 1. Load MOC record & project config from Jira entity properties first, with KVS fallback.
+    let record: MocRecord | null = null;
+    try {
+      record = await getMocRecordProperty(issueKey, 'asApp');
+    } catch (propErr) {
+      console.error(
+        `[moc-validator] Failed reading issue property ${issueKey}/${MOC_RECORD_PROPERTY_KEY}; falling back to KVS:`,
+        propErr
+      );
+    }
+    if (!record) {
+      record = await getMocRecord(issueKey);
+      if (record) {
+        console.info(`[moc-validator] Loaded ${issueKey} from KVS fallback (entity property missing).`);
+      }
+    }
+
+    let projectConfig: ProjectConfig | null = null;
+    try {
+      projectConfig = await getProjectConfigProperty(projectKey, 'asApp');
+    } catch (propErr) {
+      console.error(
+        `[moc-validator] Failed reading project property ${projectKey}/${PROJECT_CONFIG_PROPERTY_KEY}; falling back to KVS:`,
+        propErr
+      );
+    }
+    if (!projectConfig) {
+      projectConfig = (await getStoredProjectConfig(projectKey)) ?? buildDefaultProjectConfig(projectKey);
+    }
 
     if (!record) {
       const errorMessage = `MOC Gate blocked (${issueKey}): no safety intake record found. Open the MOC Gatekeeper issue panel to complete intake, SOP pinning, checklist, and sign-offs.`;

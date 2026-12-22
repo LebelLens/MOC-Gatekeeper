@@ -15,10 +15,18 @@ import {
   detectSimopsConflicts,
   fetchIssueMetadata,
   fetchIssueSnapshot,
-  fetchOpenMocIssues,
   findOverlapsFromSnapshot,
   resolveParentUnit,
 } from '../lib/conflicts';
+import {
+  getMocRecordProperty,
+  getProjectConfigProperty,
+  listMocRecordProperties,
+  MOC_RECORD_PROPERTY_KEY,
+  PROJECT_CONFIG_PROPERTY_KEY,
+  setMocRecordProperty,
+  setProjectConfigProperty,
+} from '../lib/entityProperties';
 import {
   evaluateReadiness,
   isTemporaryChange,
@@ -26,10 +34,11 @@ import {
 } from '../lib/riskEngine';
 import {
   appendAuditEvent,
+  buildDefaultProjectConfig,
   extractProjectKey,
   getAuditTimeline,
   getMocRecord,
-  getProjectConfig,
+  getStoredProjectConfig,
   listMocRecords,
   saveMocRecord,
   saveProjectConfig,
@@ -60,6 +69,150 @@ const VALID_CHANGE_TYPES = new Set<ChangeType>([
 
 const VALID_DURATION_TYPES = new Set<DurationType>(['permanent', 'temporary']);
 const VALID_ROLES = new Set<SignOffRole>(['process', 'ops', 'ehs']);
+
+/**
+ * Writes a MocRecord to both @forge/kvs (audit/cache compatibility) and its Jira issue
+ * property (`moc-gatekeeper-record`) so cross-product actions/triggers stay in sync.
+ */
+async function persistMocRecord(record: MocRecord): Promise<MocRecord> {
+  const saved = await saveMocRecord(record);
+  try {
+    await setMocRecordProperty(saved, 'asUser');
+  } catch (err) {
+    console.error(
+      `[moc-resolver] Failed mirroring ${saved.issueKey}/${MOC_RECORD_PROPERTY_KEY} to Jira issue property:`,
+      err
+    );
+    throw err;
+  }
+  return saved;
+}
+
+/**
+ * Reads a MocRecord from Jira issue property first; if absent and present in Jira KVS,
+ * backfills it into the Jira issue property once.
+ */
+async function loadMocRecordWithBackfill(issueKey: string): Promise<MocRecord | null> {
+  let fromProp: MocRecord | null = null;
+  try {
+    fromProp = await getMocRecordProperty(issueKey, 'asUser');
+  } catch (err) {
+    console.error(
+      `[moc-resolver] Failed reading ${issueKey}/${MOC_RECORD_PROPERTY_KEY}; checking KVS:`,
+      err
+    );
+  }
+  if (fromProp) {
+    return fromProp;
+  }
+
+  const fromKvs = await getMocRecord(issueKey);
+  if (!fromKvs) {
+    return null;
+  }
+
+  try {
+    await setMocRecordProperty(fromKvs, 'asUser');
+    console.info(`[moc-backfill] Backfilled ${issueKey}/${MOC_RECORD_PROPERTY_KEY} from Jira KVS.`);
+  } catch (err) {
+    console.error(
+      `[moc-backfill] Failed backfilling ${issueKey}/${MOC_RECORD_PROPERTY_KEY} from Jira KVS:`,
+      err
+    );
+  }
+  return fromKvs;
+}
+
+/**
+ * Reads ProjectConfig from Jira project property first; if absent and present in Jira KVS,
+ * backfills it once (best-effort if the caller is not a project admin).
+ */
+async function loadProjectConfigWithBackfill(projectKey: string): Promise<ProjectConfig> {
+  let fromProp: ProjectConfig | null = null;
+  try {
+    fromProp = await getProjectConfigProperty(projectKey, 'asUser');
+  } catch (err) {
+    console.error(
+      `[moc-resolver] Failed reading ${projectKey}/${PROJECT_CONFIG_PROPERTY_KEY}; checking KVS:`,
+      err
+    );
+  }
+  if (fromProp) {
+    return fromProp;
+  }
+
+  const fromKvs = await getStoredProjectConfig(projectKey);
+  if (!fromKvs) {
+    console.info(
+      `[moc-resolver] No project config in Jira property or KVS for ${projectKey}; returning defaults.`
+    );
+    return buildDefaultProjectConfig(projectKey);
+  }
+
+  try {
+    await setProjectConfigProperty(fromKvs, 'asUser');
+    console.info(
+      `[moc-backfill] Backfilled ${projectKey}/${PROJECT_CONFIG_PROPERTY_KEY} from Jira KVS.`
+    );
+  } catch (err) {
+    console.warn(
+      `[moc-backfill] Could not backfill ${projectKey}/${PROJECT_CONFIG_PROPERTY_KEY} (caller may lack ADMINISTER_PROJECTS):`,
+      err
+    );
+  }
+  return fromKvs;
+}
+
+/**
+ * Discovers project MOC records via Jira entity properties merged with Jira KVS,
+ * backfilling any KVS-only records into Jira issue properties once.
+ */
+async function loadProjectRecordsWithBackfill(projectKey: string) {
+  const [discovered, kvsRecords] = await Promise.all([
+    listMocRecordProperties({ projectKey, openOnly: false, mode: 'asUser' }),
+    listMocRecords(projectKey),
+  ]);
+
+  const mergedByKey = new Map<string, MocRecord>(discovered.recordsByKey);
+  const toBackfill: MocRecord[] = [];
+
+  for (const kvsRec of kvsRecords) {
+    const key = kvsRec.issueKey.toUpperCase();
+    const existing = mergedByKey.get(key);
+    if (!existing) {
+      mergedByKey.set(key, kvsRec);
+      toBackfill.push(kvsRec);
+    } else if ((kvsRec.updatedAt || '') > (existing.updatedAt || '')) {
+      mergedByKey.set(key, kvsRec);
+      toBackfill.push(kvsRec);
+    }
+  }
+
+  if (toBackfill.length > 0) {
+    await Promise.all(
+      toBackfill.map(async (rec) => {
+        try {
+          await setMocRecordProperty(rec, 'asUser');
+          console.info(
+            `[moc-backfill] Backfilled ${rec.issueKey}/${MOC_RECORD_PROPERTY_KEY} from Jira KVS.`
+          );
+        } catch (err) {
+          console.error(
+            `[moc-backfill] Failed backfilling ${rec.issueKey}/${MOC_RECORD_PROPERTY_KEY} from Jira KVS:`,
+            err
+          );
+        }
+      })
+    );
+  }
+
+  return {
+    issues: discovered.issues,
+    openIssues: discovered.issues.filter((i) => i.statusCategory !== 'done'),
+    recordsByKey: mergedByKey,
+    records: Array.from(mergedByKey.values()),
+  };
+}
 
 function getCallerAccountId(context: Record<string, unknown> | undefined): string {
   const accountId = typeof context?.accountId === 'string' ? context.accountId.trim() : '';
@@ -174,6 +327,7 @@ async function hydrateEvaluation(record: MocRecord, projectConfig: ProjectConfig
       });
     } catch (err) {
       conflictLookupError = err instanceof Error ? err.message : String(err);
+      console.error(`[moc-resolver] SIMOPS conflict lookup failed for ${record.issueKey}:`, err);
     }
   }
 
@@ -239,7 +393,7 @@ resolver.define('getIntake', async ({ payload, context }) => {
     context as Record<string, unknown>
   );
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
 
   let issueMeta: { summary?: string; status?: string; reporterAccountId?: string } = {};
   try {
@@ -248,7 +402,7 @@ resolver.define('getIntake', async ({ payload, context }) => {
     console.warn(`Could not fetch Jira metadata for ${issueKey}:`, err);
   }
 
-  const stored = await getMocRecord(issueKey);
+  const stored = await loadMocRecordWithBackfill(issueKey);
   const record =
     stored ??
     createEmptyMocRecord(
@@ -309,7 +463,7 @@ resolver.define<SaveIntakePayload>('saveIntake', async ({ payload, context }) =>
   const callerAccountId = getCallerAccountId(context as Record<string, unknown>);
   const issueKey = getIssueKeyFromRequest(payload, context as Record<string, unknown>);
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
 
   const equipmentTag = normalizeEquipmentTag(payload?.equipmentTag ?? '');
   if (!equipmentTag) {
@@ -347,7 +501,7 @@ resolver.define<SaveIntakePayload>('saveIntake', async ({ payload, context }) =>
   );
 
   const issueMeta = await fetchIssueSnapshot(issueKey, 'asUser');
-  const existing = await getMocRecord(issueKey);
+  const existing = await loadMocRecordWithBackfill(issueKey);
   const now = new Date().toISOString();
 
   const record: MocRecord = existing
@@ -399,7 +553,7 @@ resolver.define<SaveIntakePayload>('saveIntake', async ({ payload, context }) =>
   record.readinessScore = evaluation.readinessScore;
   record.blockers = evaluation.blockers;
 
-  await saveMocRecord(record);
+  await persistMocRecord(record);
 
   await appendAuditEvent({
     issueKey,
@@ -456,8 +610,8 @@ resolver.define<ScanSopsPayload>('scanSops', async ({ payload, context }) => {
   const callerAccountId = getCallerAccountId(context as Record<string, unknown>);
   const issueKey = getIssueKeyFromRequest(payload, context as Record<string, unknown>);
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
-  const record = await getMocRecord(issueKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  const record = await loadMocRecordWithBackfill(issueKey);
 
   const rawTag = payload?.equipmentTag || record?.equipmentTag || '';
   const targetSpaceKey = (payload?.spaceKey || projectConfig.confluenceSpaceKey).trim().toUpperCase();
@@ -518,7 +672,7 @@ resolver.define<ScanSopsPayload>('scanSops', async ({ payload, context }) => {
     record.readinessScore = evaluation.readinessScore;
     record.blockers = evaluation.blockers;
 
-    await saveMocRecord(record);
+    await persistMocRecord(record);
 
     await appendAuditEvent({
       issueKey,
@@ -551,8 +705,8 @@ resolver.define<PinSopsPayload>('pinSops', async ({ payload, context }) => {
   const callerAccountId = getCallerAccountId(context as Record<string, unknown>);
   const issueKey = getIssueKeyFromRequest(payload, context as Record<string, unknown>);
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
-  const record = await getMocRecord(issueKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  const record = await loadMocRecordWithBackfill(issueKey);
 
   if (!record) {
     throw new Error(`No MOC intake record exists yet for ${issueKey}. Save intake first.`);
@@ -594,7 +748,7 @@ resolver.define<PinSopsPayload>('pinSops', async ({ payload, context }) => {
   record.readinessScore = evaluation.readinessScore;
   record.blockers = evaluation.blockers;
 
-  await saveMocRecord(record);
+  await persistMocRecord(record);
 
   await appendAuditEvent({
     issueKey,
@@ -623,8 +777,8 @@ resolver.define<ToggleChecklistPayload>('toggleChecklistItem', async ({ payload,
   const callerAccountId = getCallerAccountId(context as Record<string, unknown>);
   const issueKey = getIssueKeyFromRequest(payload, context as Record<string, unknown>);
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
-  const record = await getMocRecord(issueKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  const record = await loadMocRecordWithBackfill(issueKey);
 
   if (!record) {
     throw new Error(`No MOC intake record exists yet for ${issueKey}.`);
@@ -674,7 +828,7 @@ resolver.define<ToggleChecklistPayload>('toggleChecklistItem', async ({ payload,
   record.readinessScore = finalEval.readinessScore;
   record.blockers = finalEval.blockers;
 
-  await saveMocRecord(record);
+  await persistMocRecord(record);
 
   await appendAuditEvent({
     issueKey,
@@ -700,8 +854,8 @@ resolver.define<AcknowledgeConflictPayload>('acknowledgeConflict', async ({ payl
   const callerAccountId = getCallerAccountId(context as Record<string, unknown>);
   const issueKey = getIssueKeyFromRequest(payload, context as Record<string, unknown>);
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
-  const record = await getMocRecord(issueKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  const record = await loadMocRecordWithBackfill(issueKey);
 
   if (!record) {
     throw new Error(`No MOC intake record exists yet for ${issueKey}.`);
@@ -751,7 +905,7 @@ resolver.define<AcknowledgeConflictPayload>('acknowledgeConflict', async ({ payl
   record.readinessScore = evaluation.readinessScore;
   record.blockers = evaluation.blockers;
 
-  await saveMocRecord(record);
+  await persistMocRecord(record);
 
   await appendAuditEvent({
     issueKey,
@@ -778,8 +932,8 @@ resolver.define<SignOffRolePayload>('signOffRole', async ({ payload, context }) 
   const callerAccountId = getCallerAccountId(context as Record<string, unknown>);
   const issueKey = getIssueKeyFromRequest(payload, context as Record<string, unknown>);
   const projectKey = extractProjectKey(issueKey);
-  const projectConfig = await getProjectConfig(projectKey);
-  const record = await getMocRecord(issueKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  const record = await loadMocRecordWithBackfill(issueKey);
 
   if (!record) {
     throw new Error(`No MOC intake record exists yet for ${issueKey}.`);
@@ -897,7 +1051,7 @@ resolver.define<SignOffRolePayload>('signOffRole', async ({ payload, context }) 
   record.readinessScore = finalEval.readinessScore;
   record.blockers = finalEval.blockers;
 
-  await saveMocRecord(record);
+  await persistMocRecord(record);
 
   await appendAuditEvent({
     issueKey,
@@ -924,16 +1078,8 @@ resolver.define('getPlantRegistry', async ({ payload, context }) => {
     payload as { projectKey?: string },
     context as Record<string, unknown>
   );
-  const projectConfig = await getProjectConfig(projectKey);
-  const [openIssues, records] = await Promise.all([
-    fetchOpenMocIssues(projectKey, 'asUser'),
-    listMocRecords(projectKey),
-  ]);
-
-  const recordsByKey = new Map<string, MocRecord>();
-  for (const rec of records) {
-    recordsByKey.set(rec.issueKey.toUpperCase(), rec);
-  }
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  const { openIssues, recordsByKey } = await loadProjectRecordsWithBackfill(projectKey);
 
   const nowMs = Date.now();
   const rows = openIssues.map((issue) => {
@@ -1020,7 +1166,8 @@ resolver.define('getConflictBoard', async ({ payload, context }) => {
     payload as { projectKey?: string },
     context as Record<string, unknown>
   );
-  const projectConfig = await getProjectConfig(projectKey);
+  const projectConfig = await loadProjectConfigWithBackfill(projectKey);
+  await loadProjectRecordsWithBackfill(projectKey);
   return buildUnitConflictBoard(projectConfig, 'asUser');
 });
 
@@ -1029,7 +1176,7 @@ resolver.define('getInvalidatedQueue', async ({ payload, context }) => {
     payload as { projectKey?: string },
     context as Record<string, unknown>
   );
-  const records = await listMocRecords(projectKey);
+  const { records } = await loadProjectRecordsWithBackfill(projectKey);
   const nowMs = Date.now();
 
   const items = records
@@ -1093,7 +1240,7 @@ resolver.define('getProjectSettings', async ({ payload, context }) => {
     payload as { projectKey?: string },
     context as Record<string, unknown>
   );
-  return getProjectConfig(projectKey);
+  return loadProjectConfigWithBackfill(projectKey);
 });
 
 interface SaveProjectSettingsPayload {
@@ -1130,6 +1277,16 @@ resolver.define<SaveProjectSettingsPayload>(
       },
       callerAccountId
     );
+
+    try {
+      await setProjectConfigProperty(saved, 'asUser');
+    } catch (err) {
+      console.error(
+        `[moc-resolver] Failed mirroring ${projectKey}/${PROJECT_CONFIG_PROPERTY_KEY} to Jira project property:`,
+        err
+      );
+      throw err;
+    }
 
     await appendAuditEvent({
       issueKey: `${projectKey}-SETTINGS`,

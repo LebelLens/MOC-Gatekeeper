@@ -5,7 +5,7 @@
 import api, { route } from '@forge/api';
 import { createHash } from 'node:crypto';
 import { normalizeEquipmentTag } from './confluence';
-import { listMocRecords } from './storage';
+import { listMocRecordProperties } from './entityProperties';
 import {
   ApiAuthMode,
   DEFAULT_PROJECT_KEY,
@@ -331,8 +331,9 @@ export function findOverlapsFromSnapshot(params: {
 }
 
 /**
- * Queries live open MOC issues in Jira, loads KVS records for the project, and returns
- * all active SIMOPS conflicts overlapping the target equipmentTag or parentUnit.
+ * Queries live open MOC issues in Jira along with their `moc-gatekeeper-record` entity
+ * properties via bounded JQL, and returns all active SIMOPS conflicts overlapping the target
+ * equipmentTag or parentUnit. Works identically from Jira and Confluence execution contexts.
  */
 export async function detectSimopsConflicts(params: {
   projectConfig: ProjectConfig;
@@ -342,15 +343,11 @@ export async function detectSimopsConflicts(params: {
   mode?: ApiAuthMode;
 }): Promise<SimopsConflict[]> {
   const mode = params.mode ?? 'asUser';
-  const [openIssues, records] = await Promise.all([
-    fetchOpenMocIssues(params.projectConfig.projectKey, mode),
-    listMocRecords(params.projectConfig.projectKey),
-  ]);
-
-  const recordsByKey = new Map<string, MocRecord>();
-  for (const rec of records) {
-    recordsByKey.set(rec.issueKey.toUpperCase(), rec);
-  }
+  const { issues: openIssues, recordsByKey } = await listMocRecordProperties({
+    projectKey: params.projectConfig.projectKey,
+    openOnly: true,
+    mode,
+  });
 
   return findOverlapsFromSnapshot({
     equipmentTag: params.equipmentTag,
@@ -392,15 +389,11 @@ export async function buildUnitConflictBoard(
   conflictingUnits: number;
   groups: UnitConflictGroup[];
 }> {
-  const [openIssues, records] = await Promise.all([
-    fetchOpenMocIssues(projectConfig.projectKey, mode),
-    listMocRecords(projectConfig.projectKey),
-  ]);
-
-  const recordsByKey = new Map<string, MocRecord>();
-  for (const rec of records) {
-    recordsByKey.set(rec.issueKey.toUpperCase(), rec);
-  }
+  const { issues: openIssues, recordsByKey } = await listMocRecordProperties({
+    projectKey: projectConfig.projectKey,
+    openOnly: true,
+    mode,
+  });
 
   const byUnit = new Map<string, UnitConflictGroup>();
 

@@ -172,14 +172,15 @@ export function buildDefaultProjectConfig(projectKey: string): ProjectConfig {
   };
 }
 
-export async function getProjectConfig(projectKey: string): Promise<ProjectConfig> {
+/**
+ * Returns the raw stored ProjectConfig from KVS, or null if none has been saved yet.
+ */
+export async function getStoredProjectConfig(projectKey: string): Promise<ProjectConfig | null> {
   const normalizedKey = normalizeProjectKey(projectKey || DEFAULT_PROJECT_KEY);
   const stored = await kvs.get<ProjectConfig>(configKey(normalizedKey));
-
   if (!stored) {
-    return buildDefaultProjectConfig(normalizedKey);
+    return null;
   }
-
   return {
     projectKey: normalizedKey,
     tagToUnitMap: stored.tagToUnitMap ?? { ...DEFAULT_TAG_TO_UNIT_MAP },
@@ -188,10 +189,26 @@ export async function getProjectConfig(projectKey: string): Promise<ProjectConfi
       ops: Array.isArray(stored.roles?.ops) ? stored.roles.ops : [],
       ehs: Array.isArray(stored.roles?.ehs) ? stored.roles.ehs : [],
     },
-    confluenceSpaceKey: (stored.confluenceSpaceKey || DEFAULT_CONFLUENCE_SPACE_KEY).trim().toUpperCase(),
+    confluenceSpaceKey: (stored.confluenceSpaceKey || DEFAULT_CONFLUENCE_SPACE_KEY)
+      .trim()
+      .toUpperCase(),
     updatedAt: stored.updatedAt,
     updatedBy: stored.updatedBy,
   };
+}
+
+export async function getProjectConfig(projectKey: string): Promise<ProjectConfig> {
+  const normalizedKey = normalizeProjectKey(projectKey || DEFAULT_PROJECT_KEY);
+  const stored = await getStoredProjectConfig(normalizedKey);
+
+  if (!stored) {
+    console.info(
+      `[moc-storage] No KVS config found at ${configKey(normalizedKey)}; returning defaults.`
+    );
+    return buildDefaultProjectConfig(normalizedKey);
+  }
+
+  return stored;
 }
 
 function dedupeAccountIds(ids: unknown): string[] {
