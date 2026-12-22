@@ -1,0 +1,187 @@
+modules:
+  jira:issuePanel:
+    - key: moc-gatekeeper-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      title: MOC Safety Gatekeeper
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
+  jira:projectPage:
+    - key: moc-gatekeeper-project-page
+      resource: main
+      resolver:
+        function: resolver
+      title: MOC Plant Registry
+
+  jira:projectSettingsPage:
+    - key: moc-gatekeeper-project-settings
+      resource: main
+      resolver:
+        function: resolver
+      title: MOC Gatekeeper Settings
+
+  jira:workflowValidator:
+    - key: moc-gate-validator-module
+      name: MOC Safety Gate Validator
+      description: Fail-closed validator blocking Approved for Execution until intake, SOP currency, SIMOPS ack, checklist, expiry window, and separation-of-duties sign-offs pass.
+      function: moc-gate-validator
+
+  trigger:
+    - key: moc-confluence-updated-trigger
+      function: conf-updated-fn
+      events:
+        - avi:confluence:updated:page
+    - key: moc-jira-updated-trigger
+      function: jira-updated-fn
+      events:
+        - avi:jira:updated:issue
+
+  action:
+    - key: get-moc-readiness
+      name: Get MOC Readiness
+      description: Returns deterministic risk tier (1/2/3), readiness score (0-100), required sign-off roles, SOP drift status, active SIMOPS conflicts, and exact blockers for a Jira MOC issue.
+      function: act-moc-readiness
+      actionVerb: GET
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: Jira issue key of the MOC ticket (for example, MOC-12).
+
+    - key: find-equipment-sops
+      name: Find Equipment SOPs
+      description: Normalizes an industrial equipment tag (for example R201 or r 201 to R-201) and searches the configured Confluence safety space for matching SOP pages and versions.
+      function: act-find-sops
+      actionVerb: GET
+      inputs:
+        equipmentTag:
+          title: Equipment Tag
+          type: string
+          required: true
+          description: Industrial equipment tag (for example, R-201, C-101, PT-302, P-104, B-04).
+        spaceKey:
+          title: Confluence Space Key
+          type: string
+          required: false
+          description: Optional Confluence space key override (defaults to project setting, e.g. SAFETY).
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Optional Jira project key to load default Confluence space (defaults to MOC).
+
+    - key: check-unit-conflicts
+      name: Check Unit SIMOPS Conflicts
+      description: Checks open MOC tickets for simultaneous operations (SIMOPS) conflicts on the same equipment tag or parent plant unit, or returns the full unit conflict board.
+      function: act-unit-conflicts
+      actionVerb: GET
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Jira project key to check (defaults to MOC).
+        equipmentTag:
+          title: Equipment Tag
+          type: string
+          required: false
+          description: Optional equipment tag to check for overlaps (for example, R-201).
+        parentUnit:
+          title: Parent Unit
+          type: string
+          required: false
+          description: Optional parent plant unit name to check for overlaps.
+        issueKey:
+          title: Issue Key
+          type: string
+          required: false
+          description: Optional issue key to exclude from self-conflict and derive equipment context.
+
+    - key: list-invalidated-mocs
+      name: List Invalidated MOCs
+      description: Lists all MOC records in a Jira project that have invalidated approvals, drifted Confluence SOP versions, or expired temporary bypass windows.
+      function: act-invalidated-mocs
+      actionVerb: GET
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Jira project key to inspect (defaults to MOC).
+
+  rovo:agent:
+    - key: moc-gatekeeper-agent
+      name: MOC Safety Gatekeeper
+      description: Deterministic industrial Management of Change assistant for readiness checks, SOP lookup, SIMOPS conflicts, and invalidated approvals.
+      prompt: |
+        You are the Industrial MOC & Safety Gatekeeper assistant.
+        Always rely exclusively on tool outputs to report risk tiers (1/2/3), readiness scores,
+        exact blockers, Confluence SOP versions, SIMOPS conflicts, and invalidated approvals.
+        Never guess, waive, or override safety gates. Present blockers clearly and concisely.
+      conversationStarters:
+        - Check readiness and blockers for MOC-1
+        - Find Confluence SOPs for equipment tag R-201
+        - Are there any active SIMOPS conflicts in project MOC?
+        - List invalidated or expired MOC approvals in project MOC
+      actions:
+        - get-moc-readiness
+        - find-equipment-sops
+        - check-unit-conflicts
+        - list-invalidated-mocs
+
+  rovo:mcp:
+    - key: moc-gatekeeper-mcp
+      name: MOC Gatekeeper MCP
+      tools:
+        - get-moc-readiness
+        - find-equipment-sops
+        - check-unit-conflicts
+        - list-invalidated-mocs
+
+  function:
+    - key: resolver
+      handler: resolvers/index.handler
+    - key: moc-gate-validator
+      handler: validators/mocGate.validateMocGate
+    - key: conf-updated-fn
+      handler: triggers/index.onConfluencePageUpdated
+    - key: jira-updated-fn
+      handler: triggers/index.onJiraIssueUpdated
+    - key: act-moc-readiness
+      handler: actions/index.getMocReadiness
+    - key: act-find-sops
+      handler: actions/index.findEquipmentSops
+    - key: act-unit-conflicts
+      handler: actions/index.checkUnitConflicts
+    - key: act-invalidated-mocs
+      handler: actions/index.listInvalidatedMocs
+
+resources:
+  - key: main
+    path: static/ui/build
+
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - read:jira-user
+    - search:confluence
+    - read:confluence-content.summary
+    - read:page:confluence
+
+app:
+  runtime:
+    name: nodejs26.x
+    memoryMB: 256
+    architecture: arm64
+  rovo:
+    tag: mocgate
+    description: Industrial MOC readiness, SOP drift, SIMOPS conflict, and approval gatekeeper
+    keywords:
+      - moc
+      - safety
+      - simops
+      - sop
+  id: ari:cloud:ecosystem::app/18312427-136e-44d7-ab6a-27b0eab3c6a5
